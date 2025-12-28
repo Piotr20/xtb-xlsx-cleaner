@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project specific
+input/*.xlsx
+input/*.csv
+!input/.gitkeep
+output/*.csv
+output/*.xlsx
+!output/.gitkeep
+
