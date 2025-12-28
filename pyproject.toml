@@ -1,6 +1,6 @@
 [project]
 name = "xtb-cleaner"
-version = "1.0.0"
+version = "2.0.0"
 description = "Clean XTB trade history exports for portfolio tracking apps"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -9,10 +9,13 @@ dependencies = [
     "openpyxl>=3.1.0",
     "rich>=13.0.0",
     "click>=8.1.0",
+    "questionary>=2.0.0",
+    "pyyaml>=6.0.0",
 ]
 
 [project.scripts]
 xtb-cleaner = "xtb_cleaner.cli:main"
+xtb = "xtb_cleaner.cli:main"
 
 [project.optional-dependencies]
 dev = [

@@ -45,13 +45,27 @@ class AssetType(Enum):
     Attributes:
         STOCK: Regular stock/equity
         ETF: Exchange-traded fund
+        ETC: Exchange-traded commodity (gold, oil, crypto)
+        ETN: Exchange-traded note
+        REIT: Real Estate Investment Trust
         CFD: Contract for difference (derivative)
         INDEX: Index CFD (e.g., W20, DAX)
+        FOREX: Foreign exchange pair
+        CRYPTO: Cryptocurrency (via ETC or direct)
+        COMMODITY: Commodities (gold, silver, oil)
+        UNKNOWN: Unidentified asset type
     """
-    STOCK = "STOCK"
+    STOCK = "Stock"
     ETF = "ETF"
+    ETC = "ETC"
+    ETN = "ETN"
+    REIT = "REIT"
     CFD = "CFD"
-    INDEX = "INDEX"
+    INDEX = "Index"
+    FOREX = "Forex"
+    CRYPTO = "Crypto"
+    COMMODITY = "Commodity"
+    UNKNOWN = "Unknown"
 
 
 class Exchange(Enum):
@@ -82,8 +96,43 @@ CFD_SYMBOLS = frozenset({
     "OIL",      # Oil CFD
     "GOLD",     # Gold CFD
     "SILVER",   # Silver CFD
-    "EURUSD",   # Forex pair
-    "GBPUSD",   # Forex pair
+})
+
+# Forex pairs
+FOREX_SYMBOLS = frozenset({
+    "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD",
+    "EURGBP", "EURJPY", "GBPJPY", "NZDUSD", "EURAUD", "EURCHF",
+})
+
+# Known crypto ETCs/ETNs (crypto exposure via exchange-traded products)
+CRYPTO_SYMBOLS = frozenset({
+    "BTCE",     # Bitcoin ETC
+    "ETHE",     # Ethereum
+    "BTCW",     # Bitcoin
+    "21BC",     # 21Shares Bitcoin
+    "ETHW",     # Ethereum
+})
+
+# Known commodity symbols
+COMMODITY_SYMBOLS = frozenset({
+    "GOLD", "SILVER", "OIL", "NATGAS", "COPPER", "PLATINUM",
+})
+
+# Common ETF prefixes/patterns (case-insensitive matching)
+ETF_PATTERNS = frozenset({
+    "VUAA", "VUSA", "VWCE", "VGWL",  # Vanguard
+    "IWDA", "IUIT", "IUAE", "ISHARES", "ISAC",  # iShares
+    "SPY", "QQQ", "DIA", "IVV", "VOO",  # Major US ETFs
+    "SMH", "XLK", "XLF", "XLE",  # Sector ETFs
+    "LYP6", "LYMS",  # Lyxor
+    "RBOT",  # Robotics/Tech ETFs
+    "EUDF", "DFEN", "VDIV",  # Various ETFs
+    "ETFBM40TR", "ETFBW20TR", "ETFSP500",  # Polish ETFs
+})
+
+# Known REIT symbols
+REIT_SYMBOLS = frozenset({
+    "O", "NNN", "STAG", "ADC", "AGNC", "NLY", "VNQ",
 })
 
 
@@ -193,24 +242,54 @@ class Trade:
     @property
     def asset_type(self) -> AssetType:
         """
-        Determine asset type from symbol.
+        Determine asset type from symbol using pattern matching.
         
         Returns:
             AssetType enum value
             
         Example:
-            >>> trade.symbol = "W20"
+            >>> trade.symbol = "VUAA.UK"
             >>> trade.asset_type
-            AssetType.INDEX
+            AssetType.ETF
         """
-        # Check if it's a known CFD/Index
-        base_symbol = self.ticker
+        base_symbol = self.ticker.upper()
+        symbol_upper = self.symbol.upper()
+        
+        # Check for CFD/Index (no exchange suffix usually)
         if base_symbol in CFD_SYMBOLS:
             return AssetType.INDEX
         
-        # Check for ETF patterns
-        if "ETF" in self.symbol.upper():
+        # Check for Forex
+        if base_symbol in FOREX_SYMBOLS:
+            return AssetType.FOREX
+        
+        # Check for Crypto ETCs
+        if base_symbol in CRYPTO_SYMBOLS:
+            return AssetType.CRYPTO
+        
+        # Check for Commodities
+        if base_symbol in COMMODITY_SYMBOLS:
+            return AssetType.COMMODITY
+        
+        # Check for REITs
+        if base_symbol in REIT_SYMBOLS:
+            return AssetType.REIT
+        
+        # Check for ETF patterns (name contains ETF or matches known patterns)
+        if "ETF" in symbol_upper:
             return AssetType.ETF
+        if any(base_symbol.startswith(pattern) for pattern in ETF_PATTERNS):
+            return AssetType.ETF
+        if base_symbol in ETF_PATTERNS:
+            return AssetType.ETF
+        
+        # Check for ETC patterns
+        if "ETC" in symbol_upper:
+            return AssetType.ETC
+        
+        # Check for ETN patterns
+        if "ETN" in symbol_upper:
+            return AssetType.ETN
             
         # Check if it has margin (indicates CFD)
         if self.margin and self.margin > 0:
@@ -237,6 +316,198 @@ class Trade:
             Sum of commission, swap, and rollover fees
         """
         return self.commission + self.swap + self.rollover
+
+
+@dataclass
+class Dividend:
+    """
+    Represents a dividend payment received from XTB.
+    
+    Attributes:
+        id: Transaction ID from XTB
+        date: When the dividend was received
+        symbol: Stock/ETF symbol (e.g., ALR.PL)
+        gross_amount: Gross dividend amount before tax
+        withholding_tax: Tax withheld at source
+        net_amount: Net amount after tax (gross_amount - withholding_tax)
+        currency: Currency of the dividend payment
+        comment: Original comment from XTB statement
+        
+    Example:
+        >>> dividend = Dividend(
+        ...     id="871514683",
+        ...     date=datetime(2025, 7, 14, 11, 56, 3),
+        ...     symbol="ALR.PL",
+        ...     gross_amount=Decimal("9.19"),
+        ...     withholding_tax=Decimal("1.75"),
+        ...     net_amount=Decimal("7.44"),
+        ...     currency="PLN",
+        ...     comment="ALR.PL PLN 9.1900/ SHR",
+        ... )
+    """
+    id: str
+    date: datetime
+    symbol: str
+    gross_amount: Decimal
+    withholding_tax: Decimal = Decimal("0")
+    net_amount: Decimal = Decimal("0")
+    currency: str = "PLN"
+    comment: Optional[str] = None
+
+    @property
+    def ticker(self) -> str:
+        """
+        Extract clean ticker symbol without exchange suffix.
+        
+        Returns:
+            Ticker symbol without .PL, .US, .DE suffix
+        """
+        for suffix in [".PL", ".US", ".DE", ".UK", ".FR"]:
+            if self.symbol.endswith(suffix):
+                return self.symbol[:-len(suffix)]
+        return self.symbol
+
+
+@dataclass
+class OpenPosition:
+    """
+    Represents a currently open position in XTB.
+    
+    Attributes:
+        position_id: Unique position identifier
+        symbol: Trading symbol (e.g., VUAA.UK)
+        trade_type: BUY or SELL
+        volume: Number of shares/units
+        open_time: When the position was opened
+        open_price: Price at which position was opened
+        market_price: Current market price
+        purchase_value: Total purchase value
+        stop_loss: Stop loss price if set
+        take_profit: Take profit price if set
+        margin: Margin used for the position
+        commission: Trading commission
+        swap: Accumulated swap fees
+        rollover: Rollover fees
+        gross_profit_loss: Current unrealized P/L
+        comment: Additional notes
+        
+    Example:
+        >>> position = OpenPosition(
+        ...     position_id="2024891178",
+        ...     symbol="VUAA.UK",
+        ...     trade_type=TradeType.BUY,
+        ...     volume=Decimal("9"),
+        ...     open_time=datetime(2025, 9, 15, 13, 49, 16),
+        ...     open_price=Decimal("126.42"),
+        ...     market_price=Decimal("131.18"),
+        ...     purchase_value=Decimal("4135.03"),
+        ...     gross_profit_loss=Decimal("82.50"),
+        ... )
+    """
+    position_id: str
+    symbol: str
+    trade_type: TradeType
+    volume: Decimal
+    open_time: datetime
+    open_price: Decimal
+    market_price: Decimal
+    purchase_value: Decimal
+    stop_loss: Optional[Decimal] = None
+    take_profit: Optional[Decimal] = None
+    margin: Decimal = Decimal("0")
+    commission: Decimal = Decimal("0")
+    swap: Decimal = Decimal("0")
+    rollover: Decimal = Decimal("0")
+    gross_profit_loss: Decimal = Decimal("0")
+    comment: Optional[str] = None
+
+    @property
+    def ticker(self) -> str:
+        """
+        Extract clean ticker symbol without exchange suffix.
+        
+        Returns:
+            Ticker symbol without .PL, .US, .DE suffix
+        """
+        for suffix in [".PL", ".US", ".DE", ".UK", ".FR"]:
+            if self.symbol.endswith(suffix):
+                return self.symbol[:-len(suffix)]
+        return self.symbol
+
+    @property
+    def current_value(self) -> Decimal:
+        """
+        Calculate current market value of the position.
+        
+        Returns:
+            Volume * market_price
+        """
+        return self.volume * self.market_price
+
+    @property
+    def unrealized_pnl_percent(self) -> Decimal:
+        """
+        Calculate unrealized P/L as percentage.
+        
+        Returns:
+            Percentage gain/loss
+        """
+        if self.purchase_value == 0:
+            return Decimal("0")
+        return (self.gross_profit_loss / self.purchase_value) * 100
+
+    @property
+    def asset_type(self) -> AssetType:
+        """
+        Determine asset type from symbol using pattern matching.
+        
+        Returns:
+            AssetType enum value
+        """
+        base_symbol = self.ticker.upper()
+        symbol_upper = self.symbol.upper()
+        
+        # Check for CFD/Index
+        if base_symbol in CFD_SYMBOLS:
+            return AssetType.INDEX
+        
+        # Check for Forex
+        if base_symbol in FOREX_SYMBOLS:
+            return AssetType.FOREX
+        
+        # Check for Crypto ETCs
+        if base_symbol in CRYPTO_SYMBOLS:
+            return AssetType.CRYPTO
+        
+        # Check for Commodities
+        if base_symbol in COMMODITY_SYMBOLS:
+            return AssetType.COMMODITY
+        
+        # Check for REITs
+        if base_symbol in REIT_SYMBOLS:
+            return AssetType.REIT
+        
+        # Check for ETF patterns
+        if "ETF" in symbol_upper:
+            return AssetType.ETF
+        if any(base_symbol.startswith(pattern) for pattern in ETF_PATTERNS):
+            return AssetType.ETF
+        if base_symbol in ETF_PATTERNS:
+            return AssetType.ETF
+        
+        # Check for ETC patterns
+        if "ETC" in symbol_upper:
+            return AssetType.ETC
+        
+        # Check for ETN patterns
+        if "ETN" in symbol_upper:
+            return AssetType.ETN
+            
+        # Check if it has margin (indicates CFD)
+        if self.margin and self.margin > 0:
+            return AssetType.CFD
+            
+        return AssetType.STOCK
 
 
 @dataclass
@@ -277,6 +548,8 @@ class ProcessingResult:
         source_file: Path to the source file
         account: Parsed account information
         trades: List of parsed trades
+        dividends: List of parsed dividend payments
+        open_positions: List of current open positions
         trades_filtered: Number of trades filtered out
         errors: List of parsing/validation errors
         warnings: List of non-fatal warnings
@@ -286,12 +559,16 @@ class ProcessingResult:
         ...     source_file="account_2675791.xlsx",
         ...     account=account,
         ...     trades=[trade1, trade2],
+        ...     dividends=[dividend1],
+        ...     open_positions=[position1, position2],
         ...     trades_filtered=5,
         ... )
     """
     source_file: str
     account: Account
     trades: list[Trade] = field(default_factory=list)
+    dividends: list[Dividend] = field(default_factory=list)
+    open_positions: list[OpenPosition] = field(default_factory=list)
     trades_filtered: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -300,6 +577,16 @@ class ProcessingResult:
     def total_trades(self) -> int:
         """Total number of trades including filtered ones."""
         return len(self.trades) + self.trades_filtered
+
+    @property
+    def total_dividends(self) -> int:
+        """Total number of dividend payments."""
+        return len(self.dividends)
+
+    @property
+    def total_open_positions(self) -> int:
+        """Total number of open positions."""
+        return len(self.open_positions)
 
     @property
     def date_range(self) -> tuple[Optional[datetime], Optional[datetime]]:
@@ -318,4 +605,19 @@ class ProcessingResult:
     def has_errors(self) -> bool:
         """Check if processing had any errors."""
         return len(self.errors) > 0
+
+    @property
+    def total_dividend_amount(self) -> Decimal:
+        """Sum of all net dividend amounts."""
+        return sum((d.net_amount for d in self.dividends), Decimal("0"))
+
+    @property
+    def total_open_value(self) -> Decimal:
+        """Sum of all open position purchase values."""
+        return sum((p.purchase_value for p in self.open_positions), Decimal("0"))
+
+    @property
+    def total_unrealized_pnl(self) -> Decimal:
+        """Sum of all unrealized profit/loss from open positions."""
+        return sum((p.gross_profit_loss for p in self.open_positions), Decimal("0"))
 

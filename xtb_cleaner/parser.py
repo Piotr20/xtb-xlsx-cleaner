@@ -13,7 +13,15 @@ from typing import Optional
 
 import pandas as pd
 
-from .models import Account, AccountType, ProcessingResult, Trade, TradeType
+from .models import (
+    Account,
+    AccountType,
+    Dividend,
+    OpenPosition,
+    ProcessingResult,
+    Trade,
+    TradeType,
+)
 
 
 # Row indices in the XTB export format (0-based after loading)
@@ -125,10 +133,14 @@ def extract_account_id(filename: str) -> Optional[str]:
     Example:
         >>> extract_account_id("account_2675791_en_xlsx_2005-12-31_2025-12-22.xlsx")
         '2675791'
+        >>> extract_account_id("account_ike_52537140_en_xlsx_2005-12-31_2025-12-22.xlsx")
+        '52537140'
+        >>> extract_account_id("account_ikze_52953880_en_xlsx_2005-12-31_2025-12-22.xlsx")
+        '52953880'
     """
     # Pattern: account_[type_]<id>_<rest>
-    # Handle both "account_2675791_..." and "account_ike_52537140_..."
-    match = re.search(r'account_(?:ik[ez]_)?(\d+)', filename.lower())
+    # Handle "account_2675791_...", "account_ike_52537140_...", "account_ikze_52953880_..."
+    match = re.search(r'account_(?:(?:ike|ikze)_)?(\d+)', filename.lower())
     if match:
         return match.group(1)
     return None
@@ -394,6 +406,296 @@ def parse_trades(df: pd.DataFrame) -> list[Trade]:
     return trades
 
 
+def parse_dividends(file_path: Path) -> list[Dividend]:
+    """
+    Parse dividend data from the CASH OPERATION HISTORY sheet.
+    
+    Dividends are identified by "DIVIDENT" (XTB's spelling) type entries.
+    Withholding tax is linked to dividends by matching timestamp.
+    
+    Args:
+        file_path: Path to the XTB XLSX file
+        
+    Returns:
+        List of Dividend objects with gross/net amounts and tax
+        
+    Example:
+        >>> dividends = parse_dividends(Path("account_2675791.xlsx"))
+        >>> for d in dividends:
+        ...     print(f"{d.symbol}: {d.net_amount}")
+    """
+    if file_path.suffix.lower() != ".xlsx":
+        return []  # Only XLSX files have the cash operation sheet
+    
+    dividends: list[Dividend] = []
+    
+    try:
+        xlsx = pd.ExcelFile(file_path, engine="openpyxl")
+        
+        # Find the cash operation history sheet
+        cash_sheet = None
+        for sheet in xlsx.sheet_names:
+            if "cash operation" in sheet.lower():
+                cash_sheet = sheet
+                break
+        
+        if cash_sheet is None:
+            return []
+        
+        df = pd.read_excel(xlsx, sheet_name=cash_sheet, header=None)
+        
+        # Find header row with ID, Type, Time, Comment, Symbol, Amount
+        header_row_idx = None
+        for idx in range(min(20, len(df))):
+            row = df.iloc[idx].tolist()
+            row_str = [str(v).strip().lower() for v in row if not pd.isna(v)]
+            if "type" in row_str and "amount" in row_str and "symbol" in row_str:
+                header_row_idx = idx
+                break
+        
+        if header_row_idx is None:
+            return []
+        
+        # Map column indices
+        headers = df.iloc[header_row_idx].tolist()
+        col_map = {}
+        for i, h in enumerate(headers):
+            if pd.isna(h):
+                continue
+            h_lower = str(h).strip().lower()
+            if h_lower == "id":
+                col_map["id"] = i
+            elif h_lower == "type":
+                col_map["type"] = i
+            elif h_lower == "time":
+                col_map["time"] = i
+            elif h_lower == "comment":
+                col_map["comment"] = i
+            elif h_lower == "symbol":
+                col_map["symbol"] = i
+            elif h_lower == "amount":
+                col_map["amount"] = i
+        
+        # First pass: collect dividend entries with their timestamps
+        dividend_map: dict[str, dict] = {}  # timestamp_symbol -> dividend info
+        
+        for idx in range(header_row_idx + 1, len(df)):
+            row = df.iloc[idx].tolist()
+            
+            def get_val(key: str):
+                col_idx = col_map.get(key)
+                if col_idx is None or col_idx >= len(row):
+                    return None
+                val = row[col_idx]
+                return None if pd.isna(val) else val
+            
+            entry_type = get_val("type")
+            if entry_type is None:
+                continue
+            entry_type = str(entry_type).strip()
+            
+            symbol = get_val("symbol")
+            if symbol is None:
+                continue
+            symbol = str(symbol).strip()
+            
+            timestamp = parse_datetime(get_val("time"))
+            amount = parse_decimal(get_val("amount"))
+            
+            if timestamp is None or amount is None:
+                continue
+            
+            # Create a unique key for matching dividends with withholding tax
+            key = f"{timestamp}_{symbol}"
+            
+            if entry_type.upper() == "DIVIDENT":
+                dividend_map[key] = {
+                    "id": str(get_val("id") or ""),
+                    "date": timestamp,
+                    "symbol": symbol,
+                    "gross_amount": amount,
+                    "withholding_tax": Decimal("0"),
+                    "comment": str(get_val("comment") or ""),
+                }
+            elif "withholding tax" in entry_type.lower():
+                # Link to corresponding dividend
+                if key in dividend_map:
+                    dividend_map[key]["withholding_tax"] = abs(amount)
+        
+        # Convert to Dividend objects
+        for key, data in dividend_map.items():
+            net_amount = data["gross_amount"] - data["withholding_tax"]
+            dividends.append(Dividend(
+                id=data["id"],
+                date=data["date"],
+                symbol=data["symbol"],
+                gross_amount=data["gross_amount"],
+                withholding_tax=data["withholding_tax"],
+                net_amount=net_amount,
+                currency="PLN",  # XTB converts to PLN
+                comment=data["comment"],
+            ))
+        
+        # Sort by date
+        dividends.sort(key=lambda d: d.date)
+        
+    except Exception:
+        pass  # Return empty list on any error
+    
+    return dividends
+
+
+def parse_open_positions(file_path: Path) -> list[OpenPosition]:
+    """
+    Parse open positions from the OPEN POSITION sheet.
+    
+    Args:
+        file_path: Path to the XTB XLSX file
+        
+    Returns:
+        List of OpenPosition objects representing current holdings
+        
+    Example:
+        >>> positions = parse_open_positions(Path("account_ike_52537140.xlsx"))
+        >>> total_value = sum(p.purchase_value for p in positions)
+    """
+    if file_path.suffix.lower() != ".xlsx":
+        return []  # Only XLSX files have the open position sheet
+    
+    positions: list[OpenPosition] = []
+    
+    try:
+        xlsx = pd.ExcelFile(file_path, engine="openpyxl")
+        
+        # Find the open position sheet (name includes date)
+        open_sheet = None
+        for sheet in xlsx.sheet_names:
+            if "open position" in sheet.lower() and "history" not in sheet.lower():
+                open_sheet = sheet
+                break
+        
+        if open_sheet is None:
+            return []
+        
+        df = pd.read_excel(xlsx, sheet_name=open_sheet, header=None)
+        
+        # Find header row with Position, Symbol, Type, Volume, etc.
+        header_row_idx = None
+        for idx in range(min(20, len(df))):
+            row = df.iloc[idx].tolist()
+            row_str = [str(v).strip().lower() for v in row if not pd.isna(v)]
+            if "position" in row_str and "symbol" in row_str and "volume" in row_str:
+                header_row_idx = idx
+                break
+        
+        if header_row_idx is None:
+            return []
+        
+        # Map column indices
+        headers = df.iloc[header_row_idx].tolist()
+        col_map = {}
+        for i, h in enumerate(headers):
+            if pd.isna(h):
+                continue
+            h_lower = str(h).strip().lower()
+            if "position" in h_lower:
+                col_map["position"] = i
+            elif h_lower == "symbol":
+                col_map["symbol"] = i
+            elif h_lower == "type":
+                col_map["type"] = i
+            elif h_lower == "volume":
+                col_map["volume"] = i
+            elif "open time" in h_lower:
+                col_map["open_time"] = i
+            elif "open price" in h_lower:
+                col_map["open_price"] = i
+            elif "market price" in h_lower:
+                col_map["market_price"] = i
+            elif "purchase value" in h_lower:
+                col_map["purchase_value"] = i
+            elif h_lower == "sl":
+                col_map["stop_loss"] = i
+            elif h_lower == "tp":
+                col_map["take_profit"] = i
+            elif "margin" in h_lower:
+                col_map["margin"] = i
+            elif "commission" in h_lower:
+                col_map["commission"] = i
+            elif "swap" in h_lower:
+                col_map["swap"] = i
+            elif "rollover" in h_lower:
+                col_map["rollover"] = i
+            elif "gross p/l" in h_lower:
+                col_map["gross_pl"] = i
+            elif "comment" in h_lower:
+                col_map["comment"] = i
+        
+        # Parse each data row
+        for idx in range(header_row_idx + 1, len(df)):
+            row = df.iloc[idx].tolist()
+            
+            def get_val(key: str):
+                col_idx = col_map.get(key)
+                if col_idx is None or col_idx >= len(row):
+                    return None
+                val = row[col_idx]
+                return None if pd.isna(val) else val
+            
+            position_id = get_val("position")
+            if position_id is None or str(position_id).strip().lower() in ("", "total"):
+                continue
+            
+            symbol = get_val("symbol")
+            if symbol is None:
+                continue
+            symbol = str(symbol).strip()
+            
+            trade_type = parse_trade_type(get_val("type"))
+            if trade_type is None:
+                continue
+            
+            volume = parse_decimal(get_val("volume"))
+            if volume is None or volume <= 0:
+                continue
+            
+            open_time = parse_datetime(get_val("open_time"))
+            if open_time is None:
+                continue
+            
+            open_price = parse_decimal(get_val("open_price")) or Decimal("0")
+            market_price = parse_decimal(get_val("market_price")) or Decimal("0")
+            purchase_value = parse_decimal(get_val("purchase_value")) or Decimal("0")
+            
+            position = OpenPosition(
+                position_id=str(position_id).strip(),
+                symbol=symbol,
+                trade_type=trade_type,
+                volume=volume,
+                open_time=open_time,
+                open_price=open_price,
+                market_price=market_price,
+                purchase_value=purchase_value,
+                stop_loss=parse_decimal(get_val("stop_loss")),
+                take_profit=parse_decimal(get_val("take_profit")),
+                margin=parse_decimal(get_val("margin")) or Decimal("0"),
+                commission=parse_decimal(get_val("commission")) or Decimal("0"),
+                swap=parse_decimal(get_val("swap")) or Decimal("0"),
+                rollover=parse_decimal(get_val("rollover")) or Decimal("0"),
+                gross_profit_loss=parse_decimal(get_val("gross_pl")) or Decimal("0"),
+                comment=str(get_val("comment")).strip() if get_val("comment") else None,
+            )
+            positions.append(position)
+        
+        # Sort by open time
+        positions.sort(key=lambda p: p.open_time)
+        
+    except Exception:
+        pass  # Return empty list on any error
+    
+    return positions
+
+
 def parse_xtb_file(file_path: Path, exclude_cfd: bool = False) -> ProcessingResult:
     """
     Parse an XTB export file and return structured data.
@@ -454,10 +756,16 @@ def parse_xtb_file(file_path: Path, exclude_cfd: bool = False) -> ProcessingResu
         trades_filtered = len(all_trades) - len(filtered_trades)
         all_trades = filtered_trades
     
+    # Parse dividends and open positions (XLSX only)
+    dividends = parse_dividends(file_path)
+    open_positions = parse_open_positions(file_path)
+    
     return ProcessingResult(
         source_file=str(file_path),
         account=account,
         trades=all_trades,
+        dividends=dividends,
+        open_positions=open_positions,
         trades_filtered=trades_filtered,
         errors=errors,
         warnings=warnings,

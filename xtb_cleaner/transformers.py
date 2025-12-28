@@ -12,7 +12,7 @@ from typing import Optional
 
 import pandas as pd
 
-from .models import Exchange, ProcessingResult, Trade, TradeType
+from .models import Dividend, Exchange, OpenPosition, ProcessingResult, Trade, TradeType
 
 
 class BaseTransformer(ABC):
@@ -73,9 +73,10 @@ class BaseTransformer(ABC):
         """
         df = self.transform(result)
         
-        # Create output filename
-        source_name = Path(result.source_file).stem
-        output_name = f"{source_name}{self.file_suffix}"
+        # Create clean output filename: account_<id>_<account_type>_<format>
+        account_id = result.account.account_id
+        account_type = result.account.account_type.value.lower()
+        output_name = f"account_{account_id}_{account_type}{self.file_suffix}"
         
         output_dir.mkdir(parents=True, exist_ok=True)
         
@@ -106,13 +107,13 @@ class SnowballTransformer(BaseTransformer):
     Transformer for Snowball Analytics import format.
     
     Produces a CSV with the following columns:
-    - Event: Transaction type (Buy/Sell)
+    - Event: Transaction type (Buy/Sell/Dividend)
     - Date: Transaction date (YYYY-MM-DD)
     - Symbol: Ticker symbol
-    - Price: Price per unit
-    - Quantity: Number of units
+    - Price: Price per unit (or dividend amount per share)
+    - Quantity: Number of units (1 for dividends)
     - Currency: Transaction currency
-    - FeeTax: Combined fees and taxes
+    - FeeTax: Combined fees and taxes (withholding tax for dividends)
     - Exchange: Stock exchange
     - Note: Additional notes
     
@@ -131,14 +132,23 @@ class SnowballTransformer(BaseTransformer):
     def file_suffix(self) -> str:
         return "_snowball"
     
-    def __init__(self, strip_exchange_suffix: bool = False):
+    def __init__(
+        self,
+        strip_exchange_suffix: bool = False,
+        include_dividends: bool = True,
+        include_open_positions: bool = True,
+    ):
         """
         Initialize transformer.
         
         Args:
             strip_exchange_suffix: If True, remove .PL/.US/.DE from symbols
+            include_dividends: If True, include dividend events in output
+            include_open_positions: If True, include open positions as Buy events
         """
         self.strip_exchange_suffix = strip_exchange_suffix
+        self.include_dividends = include_dividends
+        self.include_open_positions = include_open_positions
     
     def _get_symbol(self, trade: Trade) -> str:
         """Get symbol, optionally stripped of exchange suffix."""
@@ -146,10 +156,23 @@ class SnowballTransformer(BaseTransformer):
             return trade.ticker
         return trade.symbol
     
+    def _get_dividend_symbol(self, dividend: Dividend) -> str:
+        """Get dividend symbol, optionally stripped of exchange suffix."""
+        if self.strip_exchange_suffix:
+            return dividend.ticker
+        return dividend.symbol
+    
+    def _get_position_symbol(self, position: OpenPosition) -> str:
+        """Get position symbol, optionally stripped of exchange suffix."""
+        if self.strip_exchange_suffix:
+            return position.ticker
+        return position.symbol
+    
     def transform(self, result: ProcessingResult) -> pd.DataFrame:
-        """Transform trades to Snowball Analytics format."""
+        """Transform trades, dividends, and open positions to Snowball Analytics format."""
         rows = []
         
+        # Add trade events (closed positions)
         for trade in result.trades:
             # Determine event type
             event = "Buy" if trade.trade_type == TradeType.BUY else "Sell"
@@ -175,7 +198,43 @@ class SnowballTransformer(BaseTransformer):
                 "Note": note,
             })
         
-        return pd.DataFrame(rows)
+        # Add open positions as Buy events (current holdings)
+        if self.include_open_positions:
+            for position in result.open_positions:
+                # Open positions are Buy transactions that haven't been closed
+                rows.append({
+                    "Event": "Buy",
+                    "Date": position.open_time.strftime("%Y-%m-%d"),
+                    "Symbol": self._get_position_symbol(position),
+                    "Price": float(position.open_price),
+                    "Quantity": float(position.volume),
+                    "Currency": result.account.currency,
+                    "FeeTax": float(position.commission),
+                    "Exchange": "",
+                    "Note": "Open position",
+                })
+        
+        # Add dividend events
+        if self.include_dividends:
+            for dividend in result.dividends:
+                rows.append({
+                    "Event": "Dividend",
+                    "Date": dividend.date.strftime("%Y-%m-%d"),
+                    "Symbol": self._get_dividend_symbol(dividend),
+                    "Price": float(dividend.net_amount),  # Net amount as "price"
+                    "Quantity": 1,  # Dividends are lump sum
+                    "Currency": dividend.currency,
+                    "FeeTax": float(dividend.withholding_tax),
+                    "Exchange": "",
+                    "Note": f"Gross: {dividend.gross_amount}" if dividend.withholding_tax > 0 else "",
+                })
+        
+        # Sort by date
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            df = df.sort_values("Date").reset_index(drop=True)
+        
+        return df
 
 
 class GetquinTransformer(BaseTransformer):
@@ -186,14 +245,14 @@ class GetquinTransformer(BaseTransformer):
     is designed to be compatible with their expected structure.
     
     Produces a CSV with columns:
-    - Type: Buy/Sell
+    - Type: Buy/Sell/Dividend
     - Date: YYYY-MM-DD
     - Ticker: Symbol without exchange suffix
-    - Shares: Quantity
-    - Price: Price per share
+    - Shares: Quantity (1 for dividends)
+    - Price: Price per share (net amount for dividends)
     - Amount: Total transaction amount
     - Currency: Transaction currency
-    - Fees: Transaction fees
+    - Fees: Transaction fees (withholding tax for dividends)
     - Notes: Additional notes
     
     Example:
@@ -209,10 +268,22 @@ class GetquinTransformer(BaseTransformer):
     def file_suffix(self) -> str:
         return "_getquin"
     
+    def __init__(self, include_dividends: bool = True, include_open_positions: bool = True):
+        """
+        Initialize transformer.
+        
+        Args:
+            include_dividends: If True, include dividend events in output
+            include_open_positions: If True, include open positions as Buy events
+        """
+        self.include_dividends = include_dividends
+        self.include_open_positions = include_open_positions
+    
     def transform(self, result: ProcessingResult) -> pd.DataFrame:
-        """Transform trades to Getquin format."""
+        """Transform trades, dividends, and open positions to Getquin format."""
         rows = []
         
+        # Add trade events (closed positions)
         for trade in result.trades:
             # Calculate total amount
             if trade.trade_type == TradeType.BUY:
@@ -232,7 +303,42 @@ class GetquinTransformer(BaseTransformer):
                 "Notes": trade.comment or "",
             })
         
-        return pd.DataFrame(rows)
+        # Add open positions as Buy events (current holdings like ETFs)
+        if self.include_open_positions:
+            for position in result.open_positions:
+                rows.append({
+                    "Type": "Buy",
+                    "Date": position.open_time.strftime("%Y-%m-%d"),
+                    "Ticker": position.ticker,
+                    "Shares": float(position.volume),
+                    "Price": float(position.open_price),
+                    "Amount": float(position.purchase_value),
+                    "Currency": result.account.currency,
+                    "Fees": float(position.commission),
+                    "Notes": "Open position",
+                })
+        
+        # Add dividend events
+        if self.include_dividends:
+            for dividend in result.dividends:
+                rows.append({
+                    "Type": "Dividend",
+                    "Date": dividend.date.strftime("%Y-%m-%d"),
+                    "Ticker": dividend.ticker,
+                    "Shares": 1,
+                    "Price": float(dividend.net_amount),
+                    "Amount": float(dividend.net_amount),
+                    "Currency": dividend.currency,
+                    "Fees": float(dividend.withholding_tax),
+                    "Notes": f"Gross: {dividend.gross_amount}" if dividend.withholding_tax > 0 else "",
+                })
+        
+        # Sort by date
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            df = df.sort_values("Date").reset_index(drop=True)
+        
+        return df
 
 
 class GenericTransformer(BaseTransformer):
@@ -240,9 +346,11 @@ class GenericTransformer(BaseTransformer):
     Generic clean CSV transformer.
     
     Produces a comprehensive CSV with all trade information cleaned up,
-    suitable for manual import or further processing.
+    suitable for manual import or further processing. Includes trades,
+    dividends, and open positions in separate sections.
     
-    Columns:
+    Columns for Trades:
+    - Record Type: "Trade"
     - Position ID: Unique trade identifier
     - Symbol: Trading symbol with exchange suffix
     - Ticker: Clean ticker without suffix
@@ -277,12 +385,25 @@ class GenericTransformer(BaseTransformer):
     def file_suffix(self) -> str:
         return "_clean"
     
+    def __init__(self, include_dividends: bool = True, include_open_positions: bool = True):
+        """
+        Initialize transformer.
+        
+        Args:
+            include_dividends: If True, include dividend records
+            include_open_positions: If True, include open position records
+        """
+        self.include_dividends = include_dividends
+        self.include_open_positions = include_open_positions
+    
     def transform(self, result: ProcessingResult) -> pd.DataFrame:
-        """Transform trades to generic clean format."""
+        """Transform trades, dividends, and positions to generic clean format."""
         rows = []
         
+        # Add trade records
         for trade in result.trades:
             rows.append({
+                "Record Type": "Trade",
                 "Position ID": trade.position_id,
                 "Symbol": trade.symbol,
                 "Ticker": trade.ticker,
@@ -292,18 +413,78 @@ class GenericTransformer(BaseTransformer):
                 "Open Price": float(trade.open_price),
                 "Close Date": trade.close_time.strftime("%Y-%m-%d %H:%M:%S"),
                 "Close Price": float(trade.close_price),
+                "Market Price": "",
                 "Purchase Value": float(trade.purchase_value) if trade.purchase_value else "",
                 "Sale Value": float(trade.sale_value) if trade.sale_value else "",
                 "Commission": float(trade.commission),
                 "Swap": float(trade.swap),
                 "Total Fees": float(trade.total_fees),
                 "Gross P/L": float(trade.gross_profit_loss),
+                "Withholding Tax": "",
                 "Exchange": _format_exchange(trade.exchange),
                 "Currency": result.account.currency,
                 "Account": result.account.account_id,
                 "Account Type": result.account.account_type.value,
                 "Notes": trade.comment or "",
             })
+        
+        # Add dividend records
+        if self.include_dividends:
+            for dividend in result.dividends:
+                rows.append({
+                    "Record Type": "Dividend",
+                    "Position ID": dividend.id,
+                    "Symbol": dividend.symbol,
+                    "Ticker": dividend.ticker,
+                    "Type": "DIVIDEND",
+                    "Quantity": "",
+                    "Open Date": "",
+                    "Open Price": "",
+                    "Close Date": dividend.date.strftime("%Y-%m-%d %H:%M:%S"),
+                    "Close Price": "",
+                    "Market Price": "",
+                    "Purchase Value": "",
+                    "Sale Value": float(dividend.gross_amount),
+                    "Commission": "",
+                    "Swap": "",
+                    "Total Fees": "",
+                    "Gross P/L": float(dividend.net_amount),
+                    "Withholding Tax": float(dividend.withholding_tax),
+                    "Exchange": "",
+                    "Currency": dividend.currency,
+                    "Account": result.account.account_id,
+                    "Account Type": result.account.account_type.value,
+                    "Notes": dividend.comment or "",
+                })
+        
+        # Add open position records
+        if self.include_open_positions:
+            for position in result.open_positions:
+                rows.append({
+                    "Record Type": "Open Position",
+                    "Position ID": position.position_id,
+                    "Symbol": position.symbol,
+                    "Ticker": position.ticker,
+                    "Type": position.trade_type.value,
+                    "Quantity": float(position.volume),
+                    "Open Date": position.open_time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "Open Price": float(position.open_price),
+                    "Close Date": "",
+                    "Close Price": "",
+                    "Market Price": float(position.market_price),
+                    "Purchase Value": float(position.purchase_value),
+                    "Sale Value": "",
+                    "Commission": float(position.commission),
+                    "Swap": float(position.swap),
+                    "Total Fees": float(position.commission + position.swap + position.rollover),
+                    "Gross P/L": float(position.gross_profit_loss),
+                    "Withholding Tax": "",
+                    "Exchange": "",
+                    "Currency": result.account.currency,
+                    "Account": result.account.account_id,
+                    "Account Type": result.account.account_type.value,
+                    "Notes": position.comment or "",
+                })
         
         return pd.DataFrame(rows)
 
