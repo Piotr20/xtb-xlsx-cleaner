@@ -53,13 +53,13 @@ def parse_decimal(value: str | float | int | None) -> Optional[Decimal]:
         return None
 
 
-def parse_datetime(value: str | None, fmt: str = "%d/%m/%Y %H:%M:%S") -> Optional[datetime]:
+def parse_datetime(value, fmt: str = "%d/%m/%Y %H:%M:%S") -> Optional[datetime]:
     """
-    Parse a datetime string from XTB format.
+    Parse a datetime from XTB format (handles both strings and datetime objects).
     
     Args:
-        value: Datetime string in XTB format (DD/MM/YYYY HH:MM:SS)
-        fmt: Expected datetime format
+        value: Datetime string in XTB format (DD/MM/YYYY HH:MM:SS) or datetime object
+        fmt: Expected datetime format for string parsing
         
     Returns:
         Parsed datetime object or None if parsing fails
@@ -67,16 +67,27 @@ def parse_datetime(value: str | None, fmt: str = "%d/%m/%Y %H:%M:%S") -> Optiona
     Example:
         >>> parse_datetime("05/02/2025 16:45:42")
         datetime(2025, 2, 5, 16, 45, 42)
+        >>> parse_datetime(datetime(2025, 2, 5, 16, 45, 42))
+        datetime(2025, 2, 5, 16, 45, 42)
     """
     if value is None or pd.isna(value):
         return None
+    
+    # Handle pandas Timestamp or datetime objects directly
+    if isinstance(value, (datetime, pd.Timestamp)):
+        return value if isinstance(value, datetime) else value.to_pydatetime()
+    
     value = str(value).strip()
     if not value:
         return None
     try:
         return datetime.strptime(value, fmt)
     except ValueError:
-        return None
+        # Try alternative format (YYYY-MM-DD HH:MM:SS)
+        try:
+            return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
 
 
 def detect_account_type(filename: str) -> AccountType:
@@ -147,6 +158,8 @@ def load_file(file_path: Path) -> pd.DataFrame:
     """
     Load XTB export file (XLSX or CSV) into a DataFrame.
     
+    For XLSX files with multiple sheets, this loads the "CLOSED POSITION HISTORY" sheet.
+    
     Args:
         file_path: Path to the file to load
         
@@ -162,8 +175,21 @@ def load_file(file_path: Path) -> pd.DataFrame:
     suffix = file_path.suffix.lower()
     
     if suffix == ".xlsx":
-        # Load XLSX without headers - we'll handle them manually
-        return pd.read_excel(file_path, header=None, engine="openpyxl")
+        # Load XLSX - check for multiple sheets
+        xlsx = pd.ExcelFile(file_path, engine="openpyxl")
+        
+        # Look for the closed positions sheet
+        target_sheet = None
+        for sheet_name in xlsx.sheet_names:
+            if "closed" in sheet_name.lower() and "position" in sheet_name.lower():
+                target_sheet = sheet_name
+                break
+        
+        # Fall back to first sheet if no closed positions sheet found
+        if target_sheet is None:
+            target_sheet = xlsx.sheet_names[0]
+        
+        return pd.read_excel(xlsx, sheet_name=target_sheet, header=None)
     elif suffix == ".csv":
         # Load CSV without headers
         return pd.read_csv(file_path, header=None, encoding="utf-8")
